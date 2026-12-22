@@ -1043,12 +1043,12 @@ class Solution:
                             self._Match(entry[0], 0, removed, chars, entry[3],
                                         100.0 + bonus - 0.01 * removed, cand))
 
-        # 1b) A teacher-generated typo in the public test is exactly the removal
-        # of the leading "Đ" of a street name ("oàn Hoàng Minh", "C 10"...).
+        # 1b) A teacher-generated typo is often exactly the removal of the
+        # leading "Đ" of a name ("oàn Hoàng Minh", "C 10"...).
         # A repaired exact match competes with normal exact matches: this solves
         # "ông Đô" -> "Đông Đô" without breaking an exact "Ông Đồ", and
         # "P 9" -> "ĐP 9" without letting a shorter suffix "9" win.
-        if role == "street":
+        if role in self._ROLES:
             repair_best = None
             for cand, removed, chars, raw in ordered:
                 toks = [t for _, _, t in self._tokenize(cand)]
