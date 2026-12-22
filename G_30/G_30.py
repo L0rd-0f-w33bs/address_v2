@@ -28,8 +28,9 @@ from itertools import combinations
 class Solution:
     """Address parser that builds every index from the lists passed by the grader.
 
-    No old/real-world database is read here: the private list_province,
-    list_ward and list_street received in __init__ are the only vocabulary.
+    The grader's list_province/list_ward/list_street are the primary
+    vocabulary; the small alias tables only normalize common abbreviations
+    and 2024 province names merged into a differently named 2025 province.
     """
 
     # ------------------------------------------------------------ constants
@@ -102,6 +103,34 @@ class Solution:
                 "Tỉnh Thừa Thiên Huế", "T. Thừa Thiên Huế",
                 "Thành phố Huế", "TP. Huế", "TP Huế"],
         "Bà Rịa - Vũng Tàu": ["BRVT", "B.R-V.T", "Tỉnh Bà Rịa - Vũng Tàu"],
+    }
+
+    # 2024 provinces that were merged into a differently named 2025 province.
+    # These are only aliases: if the grader still supplies the old name as an
+    # entry, the direct list key wins and the old value is returned unchanged.
+    _OLD_PROVINCE_ALIASES = {
+        "Hồ Chí Minh": ["Bà Rịa - Vũng Tàu", "Bình Dương"],
+        "Đồng Nai": ["Bình Phước"],
+        "Lâm Đồng": ["Bình Thuận", "Đắk Nông"],
+        "Gia Lai": ["Bình Định"],
+        "Cà Mau": ["Bạc Liêu"],
+        "Bắc Ninh": ["Bắc Giang"],
+        "Thái Nguyên": ["Bắc Kạn"],
+        "Vĩnh Long": ["Bến Tre", "Trà Vinh"],
+        "Phú Thọ": ["Hòa Bình", "Hoà Bình", "Vĩnh Phúc"],
+        "Tuyên Quang": ["Hà Giang"],
+        "Ninh Bình": ["Hà Nam", "Nam Định"],
+        "Hải Phòng": ["Hải Dương"],
+        "Cần Thơ": ["Hậu Giang", "Sóc Trăng"],
+        "An Giang": ["Kiên Giang"],
+        "Quảng Ngãi": ["Kon Tum"],
+        "Tây Ninh": ["Long An"],
+        "Quảng Trị": ["Quảng Bình"],
+        "Đà Nẵng": ["Quảng Nam"],
+        "Đắk Lắk": ["Phú Yên"],
+        "Hưng Yên": ["Thái Bình"],
+        "Lào Cai": ["Yên Bái"],
+        "Đồng Tháp": ["Tiền Giang"],
     }
 
     # ------------------------------------------------------------ matching
@@ -469,7 +498,7 @@ class Solution:
                        "thôn", "ấp", "xóm", "bản", "khu", "kp", "tdp", "cụm"}:
                 return 2.0
         elif role == "ward":
-            if low in {"phường", "xã", "thị", "trấn", "đặc", "khu",
+            if low in {"phường", "xã", "thị", "trấn", "đặc",
                        "p", "x", "f", "tt"}:
                 return 2.0
         elif role == "province":
@@ -733,6 +762,24 @@ class Solution:
                     if self._key(alias) == "dn":
                         continue
                     register(target, alias, is_city)
+            provided_province_keys = set()
+            for name in self.list_province:
+                provided_province_keys.add(self._key(name))
+                _, base = self._split_prefix(name, self._STRIP_PROVINCE)
+                if base:
+                    provided_province_keys.add(self._key(base))
+            for target, aliases in self._OLD_PROVINCE_ALIASES.items():
+                is_city = target in self._CITY_SHORTS
+                if target not in forms:
+                    register(target, target, is_city)
+                for alias in aliases:
+                    # A 2024 list may still provide the old name.  In that
+                    # case it must remain a real entry, not an alias to the
+                    # 2025 province; otherwise the old and new identities
+                    # collapse and both can return the wrong value.
+                    if self._key(alias) in provided_province_keys:
+                        continue
+                    register(target, alias, is_city)
 
             resolved = []
             present = set()
@@ -817,8 +864,18 @@ class Solution:
         return specs
 
     # ------------------------------------------------------------ candidates
-    def _token_removable(self, token, state, house):
+    def _token_removable(self, token, state, house, role=None):
         low = token.casefold()
+        if role == "province":
+            # "Thành" alone is usually the last word of a ward/street name
+            # ("Bình Thành Lâm Đồng"), not a province label.  A real label is
+            # the two-token "Thành phố".
+            if low in ("thành", "thanh"):
+                return (len(state) > 1
+                        and self._ascii_key(state[1]) == "pho")
+            if low == "tĩnh":
+                return False
+            return low in ("tỉnh", "tinh", "phố", "pho", "tp", "t")
         if low in self._REMOVABLE_TOKENS:
             return True
         ak = self._ascii_key(token)
@@ -847,7 +904,75 @@ class Solution:
                     return True
         return False
 
-    def _candidates(self, text):
+    @staticmethod
+    def _is_district_marker(toks, i):
+        """True when toks[i] begins a legacy district label.
+
+        The graded vocabulary has no district list, but 2024-style addresses
+        may still contain "Quận X", "Huyện X", "Thị xã X" or "Q./H. X".
+        Those segments must be ignored instead of being matched as a ward or
+        province.  This helper handles full words; Q./H. are considered
+        separately as candidate splits because H. also means Hẻm.
+        """
+        if i < 0 or i >= len(toks):
+            return False
+        low = toks[i].casefold()
+        if low in ("quận", "huyện", "tx"):
+            return True
+        return (low == "thị" and i + 1 < len(toks)
+                and toks[i + 1].casefold() == "xã")
+
+    @staticmethod
+    def _is_city_marker(toks, i):
+        """True for a 'Thành phố X' / 'TP. X' label position.
+
+        Such a label can be the province itself, but in a legacy address it
+        can also be a district-level city between ward and province.
+        """
+        if i < 0 or i >= len(toks):
+            return False
+        low = toks[i].casefold()
+        if low in ("tp", "thànhphố"):
+            return True
+        return (low == "thành" and i + 1 < len(toks)
+                and toks[i + 1].casefold() == "phố")
+
+    @staticmethod
+    def _is_abbrev_district_marker(toks, i):
+        """Q./H. used for Quận/Huyện, e.g. 'P. 1 Q. 1 Tỉnh X'.
+
+        Single-letter H is also Hẻm at the start of a street, so this is only
+        a candidate split; the caller compares it with the normal parse.
+        """
+        if i < 0 or i + 1 >= len(toks):
+            return False
+        tok = toks[i]
+        return len(tok) == 1 and tok in "QH"
+
+    @staticmethod
+    def _district_group_starts(toks, start=0, end=None):
+        """Start indices of district labels, collapsing "Quận/Huyện X"."""
+        end = len(toks) if end is None else end
+        out = []
+        for i in range(max(0, start), min(len(toks), end)):
+            if not Solution._is_district_marker(toks, i):
+                continue
+            if i > 0 and Solution._is_district_marker(toks, i - 1):
+                continue
+            out.append(i)
+        return out
+
+    @staticmethod
+    def _looks_district(text):
+        toks = [t for _, _, t in Solution._tokenize(text)]
+        return bool(toks) and Solution._is_district_marker(toks, 0)
+
+    @staticmethod
+    def _looks_city_admin(text):
+        toks = [t for _, _, t in Solution._tokenize(text)]
+        return bool(toks) and Solution._is_city_marker(toks, 0)
+
+    def _candidates(self, text, role=None):
         toks = tuple(t for _, _, t in self._tokenize(text))
         if not toks:
             return []
@@ -876,7 +1001,7 @@ class Solution:
                 continue
 
             first = state[0]
-            if self._token_removable(first, state, house):
+            if self._token_removable(first, state, house, role):
                 new_house = (house or any(c.isdigit() for c in first)
                              or (len(first) == 1 and first.isalpha()))
                 if raw.startswith(first):
@@ -912,11 +1037,25 @@ class Solution:
         return (self._deadline is not None
                 and time.perf_counter() >= self._deadline)
 
-    def _match_segment(self, text, role, fuzzy_budget=None):
+    def _match_segment(self, text, role, fuzzy_budget=None, use_fuzzy=True):
         if self._out_of_time():
             return None
+        # A legacy district is never part of the graded vocabulary.
+        if self._looks_district(text):
+            return None
+        # A province-level city label cannot be a ward either.
+        if role == "ward" and self._looks_city_admin(text):
+            return None
+        if role == "province":
+            # "Tĩnh" (tilde) is a common ward ending (Tuệ Tĩnh), not the
+            # province label "Tỉnh" (hook).  The accent-insensitive aliases
+            # would otherwise swallow it from the ward.
+            first = next((t for _, _, t in self._tokenize(text)
+                          if any(c.isalpha() for c in t)), "")
+            if first.casefold() == "tĩnh":
+                return None
         index = self._index[role]
-        cands = self._candidates(text)
+        cands = self._candidates(text, role)
         if not cands:
             return None
         ordered = sorted(cands, key=lambda x: (x[1], x[2], -len(x[0])))
@@ -1019,6 +1158,8 @@ class Solution:
         # 3) fuzzy search: bigram + bit-parallel OSA for large street lists,
         #    character trie + banded OSA for smaller lists.
         for cand, removed, chars, raw in cands:
+            if not use_fuzzy:
+                break
             key = self._key(cand)
             if not key:
                 continue
@@ -1061,6 +1202,14 @@ class Solution:
         # 4) last-resort initialism fallback (e.g. a lowercase abbreviation).
         if role in ("street", "province"):
             for cand, removed, chars, raw in ordered:
+                # Full multi-word names can share initials with another entry
+                # ("Thành Huế" -> "Thanh Hóa").  Only single-token or
+                # single-letter abbreviations belong in this last-resort path.
+                ctoks = [t for _, _, t in self._tokenize(cand)
+                         if any(c.isalpha() for c in t)]
+                if not (len(ctoks) == 1
+                        or (ctoks and all(len(t) == 1 for t in ctoks))):
+                    continue
                 idx = index.initial_match(cand)
                 if idx is not None:
                     entry = index.entries[idx]
@@ -1085,9 +1234,13 @@ class Solution:
         or incomplete; addresses with the usual three comma-separated parts
         never take this path.
         """
-        toks = [t for _, _, t in self._tokenize(text)]
+        raw_toks = self._tokenize(text)
+        toks = [t for _, _, t in raw_toks]
         if not toks:
             return []
+        district_starts = self._district_group_starts(toks)
+        city_starts = [i for i in range(len(toks))
+                       if self._is_city_marker(toks, i)]
         ward_markers = []
         prov_markers = []
         for i, tok in enumerate(toks):
@@ -1138,9 +1291,15 @@ class Solution:
             for pi in prov_markers:
                 if pi <= wi:
                     continue
-                street = " ".join(toks[:wi])
-                ward = " ".join(toks[wi:pi])
-                prov = " ".join(toks[pi:])
+                district_end = ([d for d in district_starts if wi < d < pi]
+                                + [c for c in city_starts if wi < c < pi])
+                ward_end = min(district_end) if district_end else pi
+                if ward_end <= wi:
+                    continue
+                street = (text[raw_toks[0][0]:raw_toks[wi][0]].strip(" ,;/-")
+                          if wi > 0 else "")
+                ward = text[raw_toks[wi][0]:raw_toks[ward_end][0]].strip(" ,;/-")
+                prov = text[raw_toks[pi][0]:].strip(" ,;/-")
                 if prov:
                     out.append((street, ward, prov))
         return out
@@ -1153,22 +1312,25 @@ class Solution:
         "NNgô Yến Phương 45 Bá Xuyên Thái Nguyên".  Try the province as a
         suffix, then the ward as a suffix of the remainder, then the street.
         """
-        toks = [t for _, _, t in self._tokenize(text)]
+        raw_toks = self._tokenize(text)
+        toks = [t for _, _, t in raw_toks]
         n = len(toks)
         if n == 0:
             return None, None, 0
 
-        def match(a, b, role):
+        def match(a, b, role, use_fuzzy=True):
             if a >= b:
                 return None
-            text_part = " ".join(toks[a:b])
+            text_part = text[raw_toks[a][0]:raw_toks[b - 1][1]]
             if matcher is not None:
-                return matcher(text_part, role)
-            return self._match_segment(text_part, role)
+                return matcher(text_part, role, use_fuzzy)
+            return self._match_segment(text_part, role,
+                                       use_fuzzy=use_fuzzy)
 
         prov_start = n
         prov_match = None
         best_prov_key = None
+        prov_candidates = {}
         # Province names can have a prefix (T., Tỉnh, TP., Thành phố), so
         # inspect the last few tokens.  Prefer the lowest distance; among equal
         # distances prefer the longer suffix so "Tỉnh Ninh Bình" keeps "Tỉnh"
@@ -1179,102 +1341,168 @@ class Solution:
             m = match(i, n, "province")
             if m is None:
                 continue
-            key = (m.dist, i)
+            prov_candidates[i] = m
+            # A last-resort initialism ("Thành Huế" -> "Thanh Hóa", quality
+            # ~40) must not beat a real suffix such as "Huế" just because it
+            # covers more tokens at the same string distance.
+            key = (0 if m.quality >= 60.0 else 1, m.dist, i)
             if best_prov_key is None or key < best_prov_key:
                 best_prov_key = key
                 prov_start = i
                 prov_match = m
 
-        prefix_end = prov_start if prov_match is not None else n
-        best = None
-        best_result = None
-        best_reliable = 0
+        # "Tuệ Tĩnh Sơn La": the selected longer suffix is "Tĩnh Sơn La"
+        # (Tỉnh = label, Sơn La = province), but "Tĩnh" actually finishes the
+        # ward "Tuệ Tĩnh".  If every removed token is a valid province label
+        # and a real ward ends at the base province, prefer the base start.
+        if prov_match is not None and prov_match.removed > 0:
+            label_end = prov_start + prov_match.removed
+            if label_end <= n and all(
+                    self._token_removable(toks[k], toks[k:], False, "province")
+                    for k in range(prov_start, label_end)):
+                ward_ends = any(
+                    (lambda wm: wm is not None
+                     and self._acc(wm.text) == self._acc(wm.name))(
+                        match(j, label_end, "ward", False))
+                    for j in range(max(0, label_end - 5), label_end))
+                if ward_ends and label_end in prov_candidates:
+                    prov_start = label_end
+                    prov_match = prov_candidates[label_end]
 
-        def consider(street_match, ward_match, prov_match):
-            nonlocal best, best_result, best_reliable
-            if street_match is None and ward_match is None and prov_match is None:
-                return
-            matches = [street_match, ward_match, prov_match]
-            q = self._quality(self._ROLES, matches)
-            if best is None or q > best:
-                best = q
-                best_reliable = sum(
-                    1 for m in matches
-                    if m is not None and (m.dist == 0 or m.quality >= 98.0))
-                best_result = {
-                    "street": street_match.name if street_match else None,
-                    "ward": ward_match.name if ward_match else None,
-                    "province": prov_match.name if prov_match else None,
-                }
+        base_prefix_end = prov_start if prov_match is not None else n
 
-        ward_candidates = []
-        ward_marker = any(
-            t.casefold() in {"phường", "xã", "p", "x", "f", "tt",
-                             "thị", "trấn", "đặc", "khu"}
-            or t.casefold().startswith(("phường", "xã", "thịtrấn", "đặckhu"))
-            for t in toks[:prefix_end]
-        )
-        for j in range(max(0, prefix_end - 6), prefix_end):
-            wm = match(j, prefix_end, "ward")
-            if wm is None:
-                continue
+        # Legacy no-comma rows may contain "..., Quận X, Tỉnh Y" (or Q./H.).
+        # Try the normal split and the likely district cuts; the best-scoring
+        # parse wins.  This keeps "H. Yên Phụ" (Hẻm) safe while fixing
+        # "Xã ... H. Tiểu Cần Tỉnh ...".
+        full_cuts = (self._district_group_starts(toks, 0, base_prefix_end)
+                     + [i for i in range(base_prefix_end)
+                        if self._is_city_marker(toks, i)])
+        abbrev_cuts = [i for i in range(base_prefix_end)
+                       if self._is_abbrev_district_marker(toks, i)]
+        prefix_ends = []
+        if full_cuts:
+            prefix_ends.append(max(full_cuts))
+        if abbrev_cuts:
+            prefix_ends.append(max(abbrev_cuts))
+        prefix_ends.append(base_prefix_end)
+        prefix_ends = list(dict.fromkeys(prefix_ends))
+
+        def parse_prefix(prefix_end):
+            best = None
+            best_result = None
+            best_reliable = 0
+
+            def consider(street_match, ward_match, prov_match):
+                nonlocal best, best_result, best_reliable
+                if (street_match is None and ward_match is None
+                        and prov_match is None):
+                    return
+                matches = [street_match, ward_match, prov_match]
+                q = self._quality(self._ROLES, matches)
+                if best is None or q > best:
+                    best = q
+                    best_reliable = sum(
+                        1 for m in matches
+                        if m is not None and (m.dist == 0 or m.quality >= 98.0))
+                    best_result = {
+                        "street": street_match.name if street_match else None,
+                        "ward": ward_match.name if ward_match else None,
+                        "province": prov_match.name if prov_match else None,
+                    }
+
+            ward_candidates = []
+            ward_marker = any(
+                t.casefold() in {"phường", "xã", "p", "x", "f", "tt",
+                                 "thị", "trấn", "đặc"}
+                or t.casefold().startswith(("phường", "xã", "thịtrấn", "đặckhu"))
+                for t in toks[:prefix_end]
+            )
             # A fuzzy ward after only a house-number prefix (e.g. "A", "193")
-            # is usually a street name misread as an admin unit, e.g.
-            # "A193 Trường Ninh Quảng Trị" -> fuzzy "Trường Vinh".
-            # Keep it out when there is no ward type word; exact matches stay.
+            # is usually a street name misread as an admin unit.
             starts_house = bool(toks) and (
                 any(c.isdigit() for c in toks[0])
-                or (len(toks[0]) == 1 and toks[0].isalpha() and toks[0].isupper()))
-            house_prefix = all(
-                any(c.isdigit() for c in t)
-                or (len(t) == 1 and t.isalpha() and t.isupper())
-                for t in toks[:j])
-            if (wm.dist > 0 and not ward_marker and starts_house
-                    and (j == 0 or house_prefix)):
+                or (len(toks[0]) == 1 and toks[0].isalpha()
+                    and toks[0].isupper()))
+
+            def ward_ok(j, wm):
+                if wm.dist <= 0 or ward_marker or not starts_house:
+                    return True
+                house_prefix = all(
+                    any(c.isdigit() for c in t)
+                    or (len(t) == 1 and t.isalpha() and t.isupper())
+                    for t in toks[:j])
+                return not (j == 0 or house_prefix)
+
+            # Exact/abbreviation ward matches first.  With a 10k+ ward list
+            # every fuzzy suffix scan is expensive, and one exact ward is
+            # nearly always the intended boundary.  Fall back to fuzzy only
+            # when no cheap ward suffix exists.
+            for j in range(max(0, prefix_end - 6), prefix_end):
+                wm = match(j, prefix_end, "ward", False)
+                if wm is not None and ward_ok(j, wm):
+                    ward_candidates.append((j, wm))
+            if not ward_candidates:
+                for j in range(max(0, prefix_end - 6), prefix_end):
+                    wm = match(j, prefix_end, "ward")
+                    if wm is not None and ward_ok(j, wm):
+                        ward_candidates.append((j, wm))
+
+            # If the whole prefix is a ward, there is no street before it.
+            if ward_candidates and ward_candidates[0][0] == 0:
+                wm0 = ward_candidates[0][1]
+                first_tok = toks[0] if prefix_end > 0 else ""
+                low_first = first_tok.casefold()
+                pure_ward = (
+                    wm0.removed == 0
+                    or low_first in {"phường", "xã", "p", "x", "f", "tt",
+                                     "thị", "trấn", "đặc"}
+                    or low_first.startswith(("phường", "xã", "thị trấn",
+                                             "đặc khu"))
+                    or (len(first_tok) > 1 and first_tok[0] in "PpXxFf"
+                        and first_tok[1].isupper())
+                )
+                consider(None, wm0, prov_match)
+                if pure_ward:
+                    return best_result, best, best_reliable
+
+            # Street before a ward; prefer the longest ward suffix, but keep
+            # the best quality if several short suffixes happen to match.
+            for j, wm in sorted(ward_candidates):
+                sm = match(0, j, "street") if j > 0 else None
+                if sm is None:
+                    continue
+                consider(sm, wm, prov_match)
+
+            # No ward, or none of the ward splits also gave a street: try the
+            # whole remaining prefix as a street.
+            if prefix_end > 0:
+                sm = match(0, prefix_end, "street")
+                if sm is not None:
+                    consider(sm, None, prov_match)
+
+            if best_result is None and prov_match is not None:
+                consider(None, None, prov_match)
+            return best_result, best, best_reliable
+
+        overall = None
+        for prefix_end in prefix_ends:
+            result = parse_prefix(prefix_end)
+            if result[0] is None:
                 continue
-            ward_candidates.append((j, wm))
-
-        # If the whole prefix is a ward, there is no street before it.  But
-        # `_match_segment` may have found a ward by dropping a leading "street"
-        # token (e.g. "B107 Giao Minh" -> ward "Giao Minh"), so only take this
-        # shortcut when the prefix starts with a ward type or has no removed
-        # tokens at all.
-        if ward_candidates and ward_candidates[0][0] == 0:
-            wm0 = ward_candidates[0][1]
-            first_tok = toks[0] if prefix_end > 0 else ""
-            low_first = first_tok.casefold()
-            pure_ward = (
-                wm0.removed == 0
-                or low_first in {"phường", "xã", "p", "x", "f", "tt",
-                                 "thị", "trấn", "đặc", "khu"}
-                or low_first.startswith(("phường", "xã", "thị trấn", "đặc khu"))
-                or (len(first_tok) > 1 and first_tok[0] in "PpXxFf"
-                    and first_tok[1].isupper())
-            )
-            consider(None, wm0, prov_match)
-            if pure_ward:
-                return best_result, best, best_reliable
-            # Otherwise keep the ward-only interpretation as a fallback and
-            # still try a street before the ward below.
-
-        # Street before a ward; prefer the longest ward suffix, but keep the
-        # best quality if several short suffixes happen to match.
-        for j, wm in sorted(ward_candidates):
-            sm = match(0, j, "street") if j > 0 else None
-            if sm is None:
-                continue
-            consider(sm, wm, prov_match)
-
-        # No ward, or none of the ward splits also gave a street: try the
-        # whole remaining prefix as a street.
-        if prefix_end > 0:
-            sm = match(0, prefix_end, "street")
-            if sm is not None:
-                consider(sm, None, prov_match)
-
-        if best_result is None and prov_match is not None:
-            consider(None, None, prov_match)
-        return best_result, best, best_reliable
+            if (overall is None
+                    or (result[1], result[2]) > (overall[1], overall[2])):
+                overall = result
+            # A district cut that already produced all three fields is very
+            # likely the intended parse.  Do not pay for the expensive
+            # uncut normal parse (the "H. Yên Phụ" Hẻm fallback is only
+            # needed when this cut does not produce a full address).
+            if (result[0]["street"] is not None
+                    and result[0]["ward"] is not None
+                    and result[0]["province"] is not None
+                    and result[2] >= 2):
+                break
+        return overall if overall is not None else (None, None, 0)
 
     def _looks_province(self, text):
         toks = [t for _, _, t in self._tokenize(text)]
@@ -1344,11 +1572,12 @@ class Solution:
         match_cache = {}
         fuzzy_budget = [self._STREET_FUZZY_BUDGET]
 
-        def match_seg(seg_text, role):
-            key = (seg_text, role)
+        def match_seg(seg_text, role, use_fuzzy=True):
+            key = (seg_text, role, use_fuzzy)
             if key not in match_cache:
                 match_cache[key] = self._match_segment(seg_text, role,
-                                                       fuzzy_budget)
+                                                       fuzzy_budget,
+                                                       use_fuzzy)
             return match_cache[key]
 
         # Fast path: standard address has exactly three comma-separated parts
