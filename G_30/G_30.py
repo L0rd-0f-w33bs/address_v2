@@ -90,7 +90,7 @@ class Solution:
 
     _PROVINCE_ALIASES = {
         "Hồ Chí Minh": [
-            "HCM", "HCMc", "HCMC", "SG", "Sài Gòn", "Sai Gon", "Ho Chi Minh",
+            "HCM", "HCMc", "HCMC", "Ho Chi Minh",
             "TPHCM", "TP.HCM", "TP. HCM", "TP HCM", "H.CM", "H.C.M",
             "T. HCM", "T HCM", "TPHồ Chí Minh", "TP. Hồ Chí Minh",
             "TP Hồ Chí Minh", "Thành phố Hồ Chí Minh",
@@ -1230,7 +1230,7 @@ class Solution:
                 elif tok[0] in "Tt":
                     prov_markers.append(i)
         # A province can also appear without a type word/when the last part is
-        # simply "HCM", "Hồ Chí Minh", "Sài Gòn"...  Recognize such a suffix
+        # simply "HCM", "Hồ Chí Minh"...  Recognize such a suffix
         # when a ward marker already exists earlier in the string.
         if ward_markers:
             prov_keys = self._index["province"].key_ids
