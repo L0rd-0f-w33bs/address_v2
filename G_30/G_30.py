@@ -1430,8 +1430,10 @@ class Solution:
                     # ("Nguyễn Văn A 4 Đường Yên Phụ ...").  Try exact street
                     # matches after dropping up to 8 leading tokens.
                     for a in range(1, min(j, 9)):
-                        sm = match(a, j, "street", False)
-                        if sm is not None:
+                        candidate_match = match(a, j, "street", False)
+                        if (candidate_match is not None
+                                and candidate_match.quality >= 90.0):
+                            sm = candidate_match
                             break
                 if sm is not None:
                     consider(sm, wm, prov_match)
@@ -1442,8 +1444,10 @@ class Solution:
                 sm = match(0, prefix_end, "street")
                 if sm is None:
                     for a in range(1, min(prefix_end, 9)):
-                        sm = match(a, prefix_end, "street", False)
-                        if sm is not None:
+                        candidate_match = match(a, prefix_end, "street", False)
+                        if (candidate_match is not None
+                                and candidate_match.quality >= 90.0):
+                            sm = candidate_match
                             break
                 if sm is not None:
                     consider(sm, None, prov_match)
@@ -1697,15 +1701,29 @@ class Solution:
     # ------------------------------------------------------------ public API
     @staticmethod
     def _clean_extra(text):
-        # A recipient name + phone number before the address.  Only a leading
-        # prefix is removed; ordinary addresses are untouched.
+        # Trailing phone and/or country/postcode noise.  Removing one can
+        # expose the other, hence the short repeated pass.
+        trailing_phone = (
+            r"(?:\s*[-–—,;:]\s*)?"
+            r"(?:\b(?:điện thoại|đt|dt|sđt|sdt|dđ|dd|hotline|"
+            r"liên hệ|lh|phone|tel|mobile)\b\s*[:.\-]?\s*)?"
+            r"\b0\d{8,10}\b\s*$")
+        trailing_country = (
+            r"(?:\s*[,;]\s*)?"
+            r"(?:\bViệt Nam\b|\bVN\b|gần chợ|\b\d{5,6}\b)\s*$")
+        for _ in range(2):
+            text = re.sub(trailing_phone, "", text, flags=re.I).strip(" ,;")
+            text = re.sub(trailing_country, "", text, flags=re.I).strip(" ,;")
+        # A leading address label ("Địa chỉ:", "Đ/c:", "Address:").
         text = re.sub(
-            r"^\s*[^,;]{0,60}?\b0\d{8,10}\b\s*(?:[-–—:]\s*)?(?:[,;]\s*)?",
-            "", text)
-        # Common trailing noise after the province (country, postcode, ...).
-        text = re.sub(
-            r"(?:\s*[,;]\s*)?(?:\bViệt Nam\b|\bVN\b|gần chợ|\b\d{5,6}\b)\s*$",
+            r"^\s*(?:địa\s*chỉ|đ/c|address)\s*[:.\-–—]?\s*",
             "", text, flags=re.I)
+        # A recipient name + phone number before the address.  The lookahead
+        # keeps a trailing-only phone from swallowing the whole address.
+        text = re.sub(
+            r"^\s*[^,;]{0,60}?\b0\d{8,10}\b\s*(?:[-–—:]\s*)?(?:[,;]\s*)?"
+            r"(?=\s*[^\s,;.])",
+            "", text)
         return text.strip(" ,;")
 
     def process(self, s: str):
