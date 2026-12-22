@@ -47,7 +47,10 @@ class Solution:
     # "63 Nguyễn Chí Thanh" (that would swallow a generated house number 63).
     _STRIP_STREET = ("Đường", "Phố", "Ngõ", "Hẻm", "Ngách", "Kiệt")
 
-    _CITY_SHORTS = {"Hà Nội", "Hải Phòng", "Huế", "Đà Nẵng", "Hồ Chí Minh", "Cần Thơ"}
+    _CITY_SHORTS = {
+        "Hà Nội", "Quảng Ninh", "Bắc Ninh", "Hải Phòng", "Huế",
+        "Đà Nẵng", "Đồng Nai", "Hồ Chí Minh", "Cần Thơ",
+    }
     _PROVINCE_SHORTS = {
         "Hà Nội", "Cao Bằng", "Tuyên Quang", "Điện Biên", "Lai Châu", "Sơn La",
         "Lào Cai", "Thái Nguyên", "Lạng Sơn", "Quảng Ninh", "Bắc Ninh", "Phú Thọ",
