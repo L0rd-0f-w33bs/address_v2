@@ -30,7 +30,7 @@ class Solution:
 
     The grader's list_province/list_ward/list_street are the primary
     vocabulary; the small alias tables only normalize common abbreviations
-    and 2024 province names merged into a differently named 2025 province.
+    and city spellings.
     """
 
     # ------------------------------------------------------------ constants
@@ -72,8 +72,8 @@ class Solution:
     }, key=len, reverse=True))
     _SHORT_PREFIXES = {"p", "x", "f", "t", "tp", "tt", "đ", "h", "k", "ng"}
     # Maximum number of expensive large-list street fuzzy searches per address.
-    # 1 keeps even malformed 2024-like rows inside the 0.1 s max / 0.01 s avg
-    # budget.  Exact matches, leading-Đ repair and initialisms are unlimited.
+    # 1 keeps even malformed rows inside the 0.1 s max / 0.01 s avg budget.
+    # Exact matches, leading-Đ repair and initialisms are unlimited.
     _STREET_FUZZY_BUDGET = 1
     # Hard per-address time budget (seconds).  The grader gives the whole
     # group zero if any single address takes >= 0.1 s, so stop expensive
@@ -99,38 +99,7 @@ class Solution:
                     "Thành phố Cần Thơ"],
         "Đà Nẵng": ["DN", "Da Nang", "TP. Đà Nẵng", "TP Đà Nẵng",
                     "Thành phố Đà Nẵng"],
-        "Huế": ["TTH", "T.T.H", "Thừa Thiên Huế", "Thua Thien Hue",
-                "Tỉnh Thừa Thiên Huế", "T. Thừa Thiên Huế",
-                "Thành phố Huế", "TP. Huế", "TP Huế"],
-        "Bà Rịa - Vũng Tàu": ["BRVT", "B.R-V.T", "Tỉnh Bà Rịa - Vũng Tàu"],
-    }
-
-    # 2024 provinces that were merged into a differently named 2025 province.
-    # These are only aliases: if the grader still supplies the old name as an
-    # entry, the direct list key wins and the old value is returned unchanged.
-    _OLD_PROVINCE_ALIASES = {
-        "Hồ Chí Minh": ["Bà Rịa - Vũng Tàu", "Bình Dương"],
-        "Đồng Nai": ["Bình Phước"],
-        "Lâm Đồng": ["Bình Thuận", "Đắk Nông"],
-        "Gia Lai": ["Bình Định"],
-        "Cà Mau": ["Bạc Liêu"],
-        "Bắc Ninh": ["Bắc Giang"],
-        "Thái Nguyên": ["Bắc Kạn"],
-        "Vĩnh Long": ["Bến Tre", "Trà Vinh"],
-        "Phú Thọ": ["Hòa Bình", "Hoà Bình", "Vĩnh Phúc"],
-        "Tuyên Quang": ["Hà Giang"],
-        "Ninh Bình": ["Hà Nam", "Nam Định"],
-        "Hải Phòng": ["Hải Dương"],
-        "Cần Thơ": ["Hậu Giang", "Sóc Trăng"],
-        "An Giang": ["Kiên Giang"],
-        "Quảng Ngãi": ["Kon Tum"],
-        "Tây Ninh": ["Long An"],
-        "Quảng Trị": ["Quảng Bình"],
-        "Đà Nẵng": ["Quảng Nam"],
-        "Đắk Lắk": ["Phú Yên"],
-        "Hưng Yên": ["Thái Bình"],
-        "Lào Cai": ["Yên Bái"],
-        "Đồng Tháp": ["Tiền Giang"],
+        "Huế": ["Thành phố Huế", "TP. Huế", "TP Huế"],
     }
 
     # ------------------------------------------------------------ matching
@@ -762,25 +731,6 @@ class Solution:
                     if self._key(alias) == "dn":
                         continue
                     register(target, alias, is_city)
-            provided_province_keys = set()
-            for name in self.list_province:
-                provided_province_keys.add(self._key(name))
-                _, base = self._split_prefix(name, self._STRIP_PROVINCE)
-                if base:
-                    provided_province_keys.add(self._key(base))
-            for target, aliases in self._OLD_PROVINCE_ALIASES.items():
-                is_city = target in self._CITY_SHORTS
-                if target not in forms:
-                    register(target, target, is_city)
-                for alias in aliases:
-                    # A 2024 list may still provide the old name.  In that
-                    # case it must remain a real entry, not an alias to the
-                    # 2025 province; otherwise the old and new identities
-                    # collapse and both can return the wrong value.
-                    if self._key(alias) in provided_province_keys:
-                        continue
-                    register(target, alias, is_city)
-
             resolved = []
             present = set()
             for name in self.list_province:
@@ -906,9 +856,9 @@ class Solution:
 
     @staticmethod
     def _is_district_marker(toks, i):
-        """True when toks[i] begins a legacy district label.
+        """True when toks[i] begins a district label.
 
-        The graded vocabulary has no district list, but 2024-style addresses
+        The graded vocabulary has no district list, but noisy input
         may still contain "Quận X", "Huyện X", "Thị xã X" or "Q./H. X".
         Those segments must be ignored instead of being matched as a ward or
         province.  This helper handles full words; Q./H. are considered
@@ -926,7 +876,7 @@ class Solution:
     def _is_city_marker(toks, i):
         """True for a 'Thành phố X' / 'TP. X' label position.
 
-        Such a label can be the province itself, but in a legacy address it
+        Such a label can be the province itself, but in a noisy address it
         can also be a district-level city between ward and province.
         """
         if i < 0 or i >= len(toks):
@@ -1040,7 +990,7 @@ class Solution:
     def _match_segment(self, text, role, fuzzy_budget=None, use_fuzzy=True):
         if self._out_of_time():
             return None
-        # A legacy district is never part of the graded vocabulary.
+        # A district segment is never part of the graded vocabulary.
         if self._looks_district(text):
             return None
         # A province-level city label cannot be a ward either.
@@ -1307,7 +1257,7 @@ class Solution:
     def _suffix_parse(self, text, matcher=None):
         """Right-to-left fallback for a comma-less address without type words.
 
-        The teacher's 2024 corpus contains e.g.
+        Comma-less examples such as
         "4 Đường Công Tâm Tả Van T. Lào Cai" and
         "NNgô Yến Phương 45 Bá Xuyên Thái Nguyên".  Try the province as a
         suffix, then the ward as a suffix of the remainder, then the street.
@@ -1371,7 +1321,7 @@ class Solution:
 
         base_prefix_end = prov_start if prov_match is not None else n
 
-        # Legacy no-comma rows may contain "..., Quận X, Tỉnh Y" (or Q./H.).
+        # Noisy no-comma rows may contain "..., Quận X, Tỉnh Y" (or Q./H.).
         # Try the normal split and the likely district cuts; the best-scoring
         # parse wins.  This keeps "H. Yên Phụ" (Hẻm) safe while fixing
         # "Xã ... H. Tiểu Cần Tỉnh ...".
@@ -1669,7 +1619,7 @@ class Solution:
         else:
             # n >= 4: common cases are an extra junk prefix/suffix (recipient
             # without phone, country, postcode).  Try the first/last three
-            # segments quickly; a legacy-district address is protected by the
+            # segments quickly; a district segment is protected by the
             # extra-segment type checks.
             if n >= 4:
                 if not any(self._looks_province(s) for s in segments[3:]):
@@ -1684,7 +1634,7 @@ class Solution:
                           match_seg(segments[-1], "province")]
                     if all(m is not None and m.dist == 0 for m in ms):
                         return {r: m.name for r, m in zip(self._ROLES, ms)}
-                # Drop one or more non-field segments (legacy district, extra
+                # Drop one or more non-field segments (district, extra
                 # junk) while keeping street/ward/province in that order.  Do
                 # not drop a later segment that itself looks like the province.
                 for combo in combinations(range(n), 3):
