@@ -1422,15 +1422,29 @@ class Solution:
             # Street before a ward; prefer the longest ward suffix, but keep
             # the best quality if several short suffixes happen to match.
             for j, wm in sorted(ward_candidates):
-                sm = match(0, j, "street") if j > 0 else None
-                if sm is None:
+                if j <= 0:
                     continue
-                consider(sm, wm, prov_match)
+                sm = match(0, j, "street")
+                if sm is None:
+                    # A recipient name or other junk may precede the street
+                    # ("Nguyễn Văn A 4 Đường Yên Phụ ...").  Try exact street
+                    # matches after dropping up to 8 leading tokens.
+                    for a in range(1, min(j, 9)):
+                        sm = match(a, j, "street", False)
+                        if sm is not None:
+                            break
+                if sm is not None:
+                    consider(sm, wm, prov_match)
 
             # No ward, or none of the ward splits also gave a street: try the
             # whole remaining prefix as a street.
             if prefix_end > 0:
                 sm = match(0, prefix_end, "street")
+                if sm is None:
+                    for a in range(1, min(prefix_end, 9)):
+                        sm = match(a, prefix_end, "street", False)
+                        if sm is not None:
+                            break
                 if sm is not None:
                     consider(sm, None, prov_match)
 
