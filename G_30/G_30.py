@@ -59,6 +59,45 @@ class Solution:
         "thànhphố", "thịtrấn", "đặckhu", "khuphố", "sốnhà", "thịxã",
     }, key=len, reverse=True))
     _SHORT_PREFIXES = {"p", "x", "f", "t", "tp", "tt", "đ", "h", "k", "ng"}
+    _CHAR_PREFIXES_BY_CH = {}
+    for _p in _CHAR_PREFIXES:
+        _pc = _p.casefold()
+        _CHAR_PREFIXES_BY_CH.setdefault(_pc[0], []).append(
+            (_pc, len(_p), _pc in _SHORT_PREFIXES)
+        )
+    _CHAR_PREFIXES_BY_CH = {k: tuple(v) for k, v in _CHAR_PREFIXES_BY_CH.items()}
+    _REPAIR_SKIP_FIRST = frozenset({
+        "đường", "phố", "ngõ", "hẻm", "ngách", "kiệt",
+        "đ", "ng", "h", "k", "số",
+    })
+    _ROLE_ORDER = {"province": 0, "ward": 1, "street": 2}
+    _VN_ASCII_TABLE = str.maketrans(
+        "àáảãạăằắẳẵặâầấẩẫậđèéẻẽẹêềếểễệìíỉĩịòóỏõọôồốổỗộơờớởỡợùúủũụưừứửữựỳýỷỹỵ",
+        "aaaaaaaaaaaaaaaaadeeeeeeeeeeeiiiiiooooooooooooooooouuuuuuuuuuuyyyyy",
+    )
+    _WARD_TO_PROVINCE_CACHE = None
+    _RE_SPLIT = re.compile(r"[,;]")
+    _RE_ALNUM = re.compile(r"[^\W\d_]+|\d+")
+    _RE_TRAILING_PHONE = re.compile(
+        r"(?:\s*[-–—,;:]\s*)?"
+        r"(?:\b(?:điện thoại|đt|dt|sđt|sdt|dđ|dd|hotline|"
+        r"liên hệ|lh|phone|tel|mobile)\b\s*[:.\-]?\s*)?"
+        r"\b0\d{8,10}\b\s*$",
+        re.I,
+    )
+    _RE_TRAILING_COUNTRY = re.compile(
+        r"(?:\s*[,;]\s*)?"
+        r"(?:\bViệt Nam\b|\bVN\b|gần chợ|\b\d{5,6}\b)\s*$",
+        re.I,
+    )
+    _RE_LEADING_LABEL = re.compile(
+        r"^\s*(?:địa\s*chỉ|đ/c|address)\s*[:.\-–—]?\s*",
+        re.I,
+    )
+    _RE_LEADING_PHONE = re.compile(
+        r"^\s*[^,;]{0,60}?\b0\d{8,10}\b\s*(?:[-–—:]\s*)?(?:[,;]\s*)?"
+        r"(?=\s*[^\s,;.])"
+    )
     # Bounded number of street fuzzy searches per address.  Small street
     # lists use bigram/bit-parallel search; the budget keeps comma-less
     # malformed rows inside the 0.01 s average target.
@@ -143,6 +182,8 @@ Cà Mau	Phường Bạc Liêu|Phường Vĩnh Trạch|Phường Hiệp Thành|X�
                     clean.append(name)
             self.names = clean
             self.entries = []          # (output_name, key, acc, is_alias, variant_keys)
+            self.entry_meta = []       # (name_stripped_cf, name_nospace_cf)
+            meta_by_name = {}
             key_ids = {}
             list_keys = set()
 
@@ -156,6 +197,9 @@ Cà Mau	Phường Bạc Liêu|Phường Vĩnh Trạch|Phường Hiệp Thành|X�
                 vkeys = {k for k in vkeys if k}
                 idx = len(self.entries)
                 self.entries.append((name, key, acc, False, tuple(sorted(vkeys))))
+                meta = (name.strip().casefold(), "".join(name.split()).casefold())
+                meta_by_name[name] = meta
+                self.entry_meta.append(meta)
                 for k in vkeys:
                     key_ids.setdefault(k, set()).add(idx)
                     list_keys.add(k)
@@ -175,18 +219,26 @@ Cà Mau	Phường Bạc Liêu|Phường Vĩnh Trạch|Phường Hiệp Thành|X�
                     continue
                 idx = len(self.entries)
                 self.entries.append((target, key, Solution._acc(alias), True, tuple(sorted(vkeys))))
+                self.entry_meta.append(meta_by_name[target])
                 for k in vkeys:
                     key_ids.setdefault(k, set()).add(idx)
                     alias_keys.add(k)
 
             self.key_ids = {k: tuple(v) for k, v in key_ids.items()}
-            root = {}
-            for key, idxs in self.key_ids.items():
-                node = root
-                for c in key:
-                    node = node.setdefault(c, {})
-                node[None] = list(idxs)
-            self.root = root
+            use_bigram = (
+                len(self.key_ids) > 2000
+                or (self.role == "street" and len(self.key_ids) > 200)
+            )
+            if use_bigram:
+                self.root = None
+            else:
+                root = {}
+                for key, idxs in self.key_ids.items():
+                    node = root
+                    for c in key:
+                        node = node.setdefault(c, {})
+                    node[None] = list(idxs)
+                self.root = root
 
             self.initial_map = {}
             self.reverse_initial = {}
@@ -203,28 +255,28 @@ Cà Mau	Phường Bạc Liêu|Phường Vĩnh Trạch|Phường Hiệp Thành|X�
                         self.reverse_initial.setdefault(abbr, []).append(i)
 
             # For a large street list the pure trie banded DP is too slow on
-            # unmatched strings.  A bigram count filter + bit-parallel OSA
-            # verification is the same idea as the original parser's
-            # Bigram/bit-parallel for large lists and for street lists >200
-            # keys (the public 409-street list); small province/ward lists
-            # keep the character trie.
+            # unmatched strings.  A length-bucketed bigram count filter +
+            # bit-parallel OSA verification is used for large lists and for
+            # street lists >200 keys; small province/ward lists keep the trie.
             self._bg_keys = None
-            if (len(self.key_ids) > 2000
-                    or (self.role == "street" and len(self.key_ids) > 200)):
+            if use_bigram:
                 keys = list(self.key_ids)
                 self._bg_keys = keys
+                self._bg_lens = [len(k) for k in keys]
                 self._bg_peqs = [Solution._make_peq(k) for k in keys]
                 self._bg_by_len = {}
-                self._bg_postings = {}
+                self._bg_len_postings = {}
                 for u, key in enumerate(keys):
-                    self._bg_by_len.setdefault(len(key), []).append(u)
+                    ln = len(key)
+                    self._bg_by_len.setdefault(ln, []).append(u)
+                    lpost = self._bg_len_postings.setdefault(ln, {})
                     padded = "#" + key + "$"
                     counts = {}
                     for i in range(len(padded) - 1):
                         g = padded[i:i + 2]
                         counts[g] = counts.get(g, 0) + 1
                     for g, c in counts.items():
-                        self._bg_postings.setdefault(g, []).append((u, c))
+                        lpost.setdefault(g, []).append((u, c))
 
         def exact(self, key):
             return self.key_ids.get(key, ())
@@ -242,34 +294,96 @@ Cà Mau	Phường Bạc Liêu|Phường Vĩnh Trạch|Phường Hiệp Thành|X�
                 g = prev + c
                 counts[g] = counts.get(g, 0) + 1
                 prev = c
-            end = prev + "$"
-            need = b + 1 - 3 * k
-            if need <= 0:
-                cands = []
-                for n in range(max(0, b - k), b + k + 1):
-                    cands.extend(self._bg_by_len.get(n, ()))
-            else:
-                shared = {}
-                for g, qc in list(counts.items()) + [(end, 1)]:
-                    for u, c in self._bg_postings.get(g, ()):
-                        shared[u] = shared.get(u, 0) + (c if c < qc else qc)
-                cands = []
-                for u, sh in shared.items():
-                    if deadline is not None and time.perf_counter() >= deadline:
-                        break
-                    n = len(self._bg_keys[u])
-                    if -k <= n - b <= k and sh >= (n if n > b else b) + 1 - 3 * k:
-                        cands.append(u)
+            q_bigrams = list(counts.items())
+            q_bigrams.append((prev + "$", 1))
+            bg_keys = self._bg_keys
+            bg_lens = self._bg_lens
+            bg_peqs = self._bg_peqs
+            bg_by_len = self._bg_by_len
+            bg_len_postings = self._bg_len_postings
+            key_ids = self.key_ids
+            osa = Solution._osa_bitpar
+            dist_cache = {}
             out = {}
-            for u in cands:
-                if deadline is not None and time.perf_counter() >= deadline:
+            ops = 0
+            timed_out = False
+
+            for cur_k in range(1, k + 1):
+                cands = []
+                for n in range(max(1, b - cur_k), b + cur_k + 1):
+                    need = (n if n > b else b) + 1 - 3 * cur_k
+                    if need <= 0:
+                        bucket = bg_by_len.get(n)
+                        if bucket:
+                            cands.extend(bucket)
+                        continue
+                    lpost = bg_len_postings.get(n)
+                    if not lpost:
+                        continue
+                    # Rarest-first prefix filter: once rem_incl < need, no
+                    # unseen candidate can possibly reach `need` shared bigrams.
+                    ordered_q = sorted(
+                        q_bigrams,
+                        key=lambda item: len(lpost.get(item[0], ())),
+                    )
+                    rem_incl = b + 1
+                    shared = {}
+                    early_done = False
+                    for g, qc in ordered_q:
+                        post = lpost.get(g)
+                        if rem_incl >= need:
+                            if post:
+                                for u, c in post:
+                                    shared[u] = shared.get(u, 0) + (c if c < qc else qc)
+                                    ops += 1
+                                    if (deadline is not None and (ops & 511) == 0
+                                            and time.perf_counter() >= deadline):
+                                        timed_out = True
+                                        break
+                        else:
+                            if not shared:
+                                early_done = True
+                                break
+                            if len(shared) <= 64:
+                                cands.extend(shared.keys())
+                                early_done = True
+                                break
+                            if post:
+                                for u, c in post:
+                                    old = shared.get(u)
+                                    if old is not None:
+                                        shared[u] = old + (c if c < qc else qc)
+                                        ops += 1
+                                        if (deadline is not None and (ops & 511) == 0
+                                                and time.perf_counter() >= deadline):
+                                            timed_out = True
+                                            break
+                        rem_incl -= qc
+                        if timed_out:
+                            break
+                    if not early_done:
+                        for u, sh in shared.items():
+                            if sh >= need:
+                                cands.append(u)
+                    if timed_out:
+                        break
+                for u in cands:
+                    d = dist_cache.get(u)
+                    if d is None:
+                        if (deadline is not None and (ops & 63) == 0
+                                and time.perf_counter() >= deadline):
+                            timed_out = True
+                            break
+                        ops += 1
+                        d = osa(bg_peqs[u], bg_lens[u], key)
+                        dist_cache[u] = d
+                    if d <= cur_k:
+                        for idx in key_ids[bg_keys[u]]:
+                            old = out.get(idx)
+                            if old is None or d < old:
+                                out[idx] = d
+                if out or timed_out:
                     break
-                d = Solution._osa_bitpar(self._bg_peqs[u], len(self._bg_keys[u]), key)
-                if d <= k:
-                    for idx in self.key_ids[self._bg_keys[u]]:
-                        old = out.get(idx)
-                        if old is None or d < old:
-                            out[idx] = d
             return list(out.items())
 
         def search(self, key, k, deadline=None):
@@ -370,30 +484,29 @@ Cà Mau	Phường Bạc Liêu|Phường Vĩnh Trạch|Phường Hiệp Thành|X�
     @lru_cache(maxsize=65536)
     def _tokenize(text):
         toks = []
-        i, n = 0, len(text)
-        while i < n:
-            c = text[i]
-            if c.isalpha():
-                j = i + 1
-                while (j < n and text[j].isalpha()
-                       and not (text[j].isupper() and text[j - 1].islower())):
-                    j += 1
-            elif c.isdigit():
-                j = i + 1
-                while j < n and text[j].isdigit():
-                    j += 1
+        for m in Solution._RE_ALNUM.finditer(text):
+            w = m.group()
+            s = m.start()
+            e = m.end()
+            if (len(w) == 1 or w[0].isdigit() or w.islower() or w.isupper()
+                    or (w[0].isupper() and w[1:].islower())):
+                toks.append((s, e, w))
             else:
-                i += 1
-                continue
-            toks.append((i, j, text[i:j]))
-            i = j
+                start = 0
+                for j in range(1, len(w)):
+                    if w[j].isupper() and w[j - 1].islower():
+                        toks.append((s + start, s + j, w[start:j]))
+                        start = j
+                toks.append((s + start, e, w[start:]))
         return toks
 
     @staticmethod
     @lru_cache(maxsize=65536)
     def _ascii_key(tok):
-        tok = tok.lower().replace("đ", "d")
-        return "".join(c for c in unicodedata.normalize("NFD", tok)
+        out = tok.lower().translate(Solution._VN_ASCII_TABLE)
+        if out.isascii():
+            return out
+        return "".join(c for c in unicodedata.normalize("NFD", out)
                        if not unicodedata.combining(c))
 
     @staticmethod
@@ -731,43 +844,48 @@ Cà Mau	Phường Bạc Liêu|Phường Vĩnh Trạch|Phường Hiệp Thành|X�
         self._province_label_by_short = self._build_province_label_map()
 
     def _build_admin_ward_maps(self):
-        """Build current-2025 ward -> province and admin-full -> list-label maps."""
-        mapping = {}
-        label_by_key = {self._key(name): name for name in self.list_ward}
-        admin_label = {}
-        for line in self._ADMIN_WARDS.strip().splitlines():
-            if not line.strip() or "\t" not in line:
-                continue
-            prov, wards = line.split("\t", 1)
-            prov = prov.strip()
-            for full in wards.split("|"):
-                full = full.strip()
-                if not full:
+        """Build (cached) current-2025 ward -> province map."""
+        if Solution._WARD_TO_PROVINCE_CACHE is None:
+            prefixes_by_kind = {
+                "phường": ("", "phuong", "p", "f"),
+                "xã": ("", "xa", "x"),
+                "thị trấn": ("", "thitran", "tt"),
+                "đặc khu": ("", "dackhu"),
+            }
+            mapping = {}
+            for line in self._ADMIN_WARDS.strip().splitlines():
+                if not line.strip() or "\t" not in line:
                     continue
-                base = full
-                kind = "phường"
-                for prefix, k in (("Phường ", "phường"), ("Xã ", "xã"),
-                                  ("Thị trấn ", "thị trấn"),
-                                  ("Đặc khu ", "đặc khu")):
-                    if full.startswith(prefix):
-                        base = full[len(prefix):]
-                        kind = k
-                        break
-                full_label = None
-                for variant in self._ward_variants(base, kind):
-                    key = self._key(variant)
-                    if not key:
+                prov, wards = line.split("\t", 1)
+                prov = prov.strip()
+                for full in wards.split("|"):
+                    full = full.strip()
+                    if not full:
                         continue
-                    if full_label is None:
-                        full_label = label_by_key.get(key)
-                    if key not in mapping:
-                        mapping[key] = prov
-                    elif mapping[key] is not None and mapping[key] != prov:
-                        mapping[key] = None
-                if full_label is not None:
-                    admin_label[full] = full_label
-        return ({k: v for k, v in mapping.items() if v is not None},
-                admin_label)
+                    base = full
+                    kind = "phường"
+                    for prefix, k in (("Phường ", "phường"), ("Xã ", "xã"),
+                                      ("Thị trấn ", "thị trấn"),
+                                      ("Đặc khu ", "đặc khu")):
+                        if full.startswith(prefix):
+                            base = full[len(prefix):]
+                            kind = k
+                            break
+                    base_key = self._key(base)
+                    if not base_key:
+                        continue
+                    for pkey in prefixes_by_kind[kind]:
+                        key = pkey + base_key
+                        old = mapping.get(key)
+                        if old is None:
+                            if key not in mapping:
+                                mapping[key] = prov
+                        elif old != prov:
+                            mapping[key] = None
+            Solution._WARD_TO_PROVINCE_CACHE = {
+                k: v for k, v in mapping.items() if v is not None
+            }
+        return Solution._WARD_TO_PROVINCE_CACHE, {}
 
     def _build_province_label_map(self):
         """Map current province shorts to the exact value present in list_province."""
@@ -1049,6 +1167,7 @@ Cà Mau	Phường Bạc Liêu|Phường Vĩnh Trạch|Phường Hiệp Thành|X�
                 continue
 
             first = state[0]
+            first_low = first.casefold()
             if self._token_removable(first, state, house, role):
                 new_house = (house or any(c.isdigit() for c in first)
                              or (len(first) == 1 and first.isalpha()))
@@ -1058,22 +1177,23 @@ Cà Mau	Phường Bạc Liêu|Phường Vĩnh Trạch|Phường Hiệp Thành|X�
                     new_raw = " ".join(state[1:])
                 stack.append((state[1:], new_house, new_raw))
 
-            if (first.casefold() not in self._REMOVABLE_TOKENS
+            if (first_low not in self._REMOVABLE_TOKENS
                     and not (first.isalpha() and first.isupper()
                              and len(first) <= 5)):
-                for pref in self._CHAR_PREFIXES:
-                    if len(first) > len(pref) and first.casefold().startswith(pref.casefold()):
-                        remainder = first[len(pref):]
+                pref_entries = self._CHAR_PREFIXES_BY_CH.get(first_low[0], ())
+                first_len = len(first)
+                for pref_cf, pref_len, is_short in pref_entries:
+                    if first_len > pref_len and first_low.startswith(pref_cf):
+                        remainder = first[pref_len:]
                         if not any(c.isalpha() for c in remainder):
                             continue
                         # Single-letter/short abbreviations are only cut when
                         # glued to an upper-case name: PBình, TQuảng, TpHCM.
-                        if (pref.casefold() in self._SHORT_PREFIXES
-                                and not remainder[0].isupper()):
+                        if is_short and not remainder[0].isupper():
                             continue
                         new_state = (remainder,) + state[1:]
                         if raw.startswith(first):
-                            new_raw = remainder + raw[len(first):]
+                            new_raw = remainder + raw[first_len:]
                         else:
                             new_raw = " ".join(new_state)
                         stack.append((new_state, house, new_raw))
@@ -1086,9 +1206,8 @@ Cà Mau	Phường Bạc Liêu|Phường Vĩnh Trạch|Phường Hiệp Thành|X�
                 and time.perf_counter() >= self._deadline)
 
     def _match_segment(self, text, role, fuzzy_budget=None, use_fuzzy=True):
-        if self._out_of_time():
-            return None
-        # A district segment is never part of the graded vocabulary.
+        # Never gate O(1) exact/repair/abbreviation lookups behind the deadline;
+        # only fuzzy searches check self._out_of_time().
         if self._looks_district(text):
             return None
         # A province-level city label cannot be a ward either.
@@ -1103,6 +1222,7 @@ Cà Mau	Phường Bạc Liêu|Phường Vĩnh Trạch|Phường Hiệp Thành|X�
             if first.casefold() == "tĩnh":
                 return None
         index = self._index[role]
+        entry_meta = index.entry_meta
         cands = self._candidates(text, role)
         if not cands:
             return None
@@ -1122,15 +1242,17 @@ Cà Mau	Phường Bạc Liêu|Phường Vĩnh Trạch|Phường Hiệp Thành|X�
             if not ids:
                 continue
             acc = self._acc(cand)
+            raw_cf = raw.strip().casefold()
+            raw_nospace = "".join(raw.split()).casefold()
             for idx in ids:
                 entry = index.entries[idx]
+                entry_cf, entry_nospace = entry_meta[idx]
                 mismatch = self._prefix_mismatch(cand, entry[0], role)
                 type_penalty = self._role_type_penalty(text, role, entry[0])
-                raw_exact = 0 if raw.strip().casefold() == entry[0].strip().casefold() else 1
-                raw_nospace = 0 if ("".join(raw.split()).casefold()
-                                    == "".join(entry[0].split()).casefold()) else 1
+                raw_exact = 0 if raw_cf == entry_cf else 1
+                raw_nospace_cmp = 0 if raw_nospace == entry_nospace else 1
                 sim = self._accent_sim(acc, entry[2])
-                sort_key = (0, mismatch, type_penalty, raw_exact, raw_nospace,
+                sort_key = (0, mismatch, type_penalty, raw_exact, raw_nospace_cmp,
                             -sim, removed, chars, 0, 1 if entry[3] else 0,
                             -len(key), idx)
                 if best is None or sort_key < best[0]:
@@ -1140,21 +1262,20 @@ Cà Mau	Phường Bạc Liêu|Phường Vĩnh Trạch|Phường Hiệp Thành|X�
 
         # 1b) A teacher-generated typo is often exactly the removal of the
         # leading "Đ" of a name ("oàn Hoàng Minh", "C 10"...).
-        # A repaired exact match competes with normal exact matches: this solves
-        # "ông Đô" -> "Đông Đô" without breaking an exact "Ông Đồ", and
-        # "P 9" -> "ĐP 9" without letting a shorter suffix "9" win.
-        if role in self._ROLES:
+        # Skip when step 1 already found a perfect unstripped exact match.
+        if (role in self._ROLES
+                and not (best is not None
+                         and best[0][:8] == (0, 0, 0, 0, 0, -1.0, 0, 0))):
+            repair_skip = self._REPAIR_SKIP_FIRST
             repair_best = None
             for cand, removed, chars, raw in ordered:
-                toks = [t for _, _, t in self._tokenize(cand)]
+                toks = self._tokenize(cand)
                 if not toks:
                     continue
-                first = toks[0]
-                if first.startswith(("Đ", "đ")):
+                first = toks[0][2]
+                if first[0] in "Đđ":
                     continue
-                if first.casefold() in {"đường", "phố", "ngõ", "hẻm",
-                                        "ngách", "kiệt", "đ", "ng", "h",
-                                        "k", "số"}:
+                if first.casefold() in repair_skip:
                     continue
                 repaired = "Đ" + cand
                 repair_raw = "Đ" + raw if raw else repaired
@@ -1163,16 +1284,18 @@ Cà Mau	Phường Bạc Liêu|Phường Vĩnh Trạch|Phường Hiệp Thành|X�
                 if not ids:
                     continue
                 acc = self._acc(repaired)
+                rraw_cf = repair_raw.strip().casefold()
+                rraw_nospace = "".join(repair_raw.split()).casefold()
                 for idx in ids:
                     entry = index.entries[idx]
+                    entry_cf, entry_nospace = entry_meta[idx]
                     mismatch = self._prefix_mismatch(repaired, entry[0], role)
                     type_penalty = self._role_type_penalty(text, role, entry[0])
-                    raw_exact = 0 if repair_raw.strip().casefold() == entry[0].strip().casefold() else 1
-                    raw_nospace = 0 if ("".join(repair_raw.split()).casefold()
-                                        == "".join(entry[0].split()).casefold()) else 1
+                    raw_exact = 0 if rraw_cf == entry_cf else 1
+                    raw_nospace_cmp = 0 if rraw_nospace == entry_nospace else 1
                     sim = self._accent_sim(acc, entry[2])
                     sort_key = (0, mismatch, type_penalty, raw_exact,
-                                raw_nospace, -sim, removed, chars, 1,
+                                raw_nospace_cmp, -sim, removed, chars, 1,
                                 1 if entry[3] else 0, -len(key), idx)
                     if repair_best is None or sort_key < repair_best[0]:
                         repair_best = (sort_key,
@@ -1203,45 +1326,62 @@ Cà Mau	Phường Bạc Liêu|Phường Vĩnh Trạch|Phường Hiệp Thành|X�
                     return self._Match(entry[0], 0, removed, chars,
                                        entry[3], 95.0 + bonus, cand)
 
-        # 3) fuzzy search: bigram + bit-parallel OSA for large street lists,
-        #    character trie + banded OSA for smaller lists.
-        for cand, removed, chars, raw in cands:
-            if not use_fuzzy:
-                break
-            key = self._key(cand)
-            if not key:
-                continue
-            k = self._max_dist(len(key))
-            # Allow two edits on the small street list; the per-address
-            # street budget below keeps worst-case comma-less inputs bounded.
-            if role == "street" and k > 2:
-                k = 2
-            if k <= 0:
-                continue
-            # Bound expensive street fuzzy searches per address.  Exact,
-            # leading-Đ repair and initialism matching above are unaffected.
-            if (role == "street" and index._bg_keys is not None
-                    and fuzzy_budget is not None):
-                if fuzzy_budget[0] <= 0:
+        # 3) fuzzy search: length-bucketed bigram + bit-parallel OSA for large
+        #    and >200-key street lists, character trie + banded OSA otherwise.
+        #    Prioritize candidates whose leading house-number/prefix was stripped
+        #    so the budget is spent on the actual name first.
+        if use_fuzzy and not self._out_of_time():
+            removable = self._REMOVABLE_TOKENS
+            fuzzy_items = []
+            for cand, removed, chars, raw in cands:
+                first = cand.split(" ", 1)[0]
+                noisy_lead = (
+                    1 if (any(c.isdigit() for c in first)
+                          or first.casefold() in removable)
+                    else 0
+                )
+                fuzzy_items.append((noisy_lead, removed, chars, -len(cand), cand, raw))
+            if len(fuzzy_items) > 1:
+                fuzzy_items.sort()
+            for noisy_lead, removed, chars, _neg_len, cand, raw in fuzzy_items:
+                if (noisy_lead == 1 and role == "street"
+                        and index._bg_keys is not None
+                        and best is not None and best[0][0] <= 1):
                     break
-                fuzzy_budget[0] -= 1
-            if self._out_of_time():
-                break
-            res = index.search(key, k, self._deadline)
-            if not res:
-                continue
-            acc = self._acc(cand)
-            for idx, dist in res:
-                entry = index.entries[idx]
-                mismatch = self._prefix_mismatch(cand, entry[0], role)
-                type_penalty = self._role_type_penalty(text, role, entry[0])
-                sim = self._accent_sim(acc, entry[2])
-                sort_key = (dist, mismatch, type_penalty, removed, chars,
-                            1 if entry[3] else 0, -sim, -len(key), idx)
-                if best is None or sort_key < best[0]:
-                    best = (sort_key,
-                            self._Match(entry[0], dist, removed, chars, entry[3],
-                                        90.0 + bonus - 10.0 * dist - 0.01 * removed, cand))
+                if self._out_of_time():
+                    break
+                key = self._key(cand)
+                if not key:
+                    continue
+                k = self._max_dist(len(key))
+                # Allow two edits on the street list; the per-address
+                # street budget and length-bucketed bigram keep it bounded.
+                if role == "street" and k > 2:
+                    k = 2
+                if k <= 0:
+                    continue
+                # Bound expensive street fuzzy searches per address.  Exact,
+                # leading-Đ repair and initialism matching above are unaffected.
+                if (role == "street" and index._bg_keys is not None
+                        and fuzzy_budget is not None):
+                    if fuzzy_budget[0] <= 0:
+                        break
+                    fuzzy_budget[0] -= 1
+                res = index.search(key, k, self._deadline)
+                if not res:
+                    continue
+                acc = self._acc(cand)
+                for idx, dist in res:
+                    entry = index.entries[idx]
+                    mismatch = self._prefix_mismatch(cand, entry[0], role)
+                    type_penalty = self._role_type_penalty(text, role, entry[0])
+                    sim = self._accent_sim(acc, entry[2])
+                    sort_key = (dist, mismatch, type_penalty, removed, chars,
+                                1 if entry[3] else 0, -sim, -len(key), idx)
+                    if best is None or sort_key < best[0]:
+                        best = (sort_key,
+                                self._Match(entry[0], dist, removed, chars, entry[3],
+                                            90.0 + bonus - 10.0 * dist - 0.01 * removed, cand))
         if best is not None:
             return best[1]
 
@@ -1270,7 +1410,10 @@ Cà Mau	Phường Bạc Liêu|Phường Vĩnh Trạch|Phường Hiệp Thành|X�
     # ------------------------------------------------------------ segmentation
     @staticmethod
     def _split_segments(text):
-        parts = [p.strip() for p in re.split(r"[,;]", text)]
+        if "," not in text and ";" not in text:
+            s = text.strip()
+            return [s] if s else []
+        parts = [p.strip() for p in Solution._RE_SPLIT.split(text)]
         return [p for p in parts if p]
 
     def _marker_triples(self, text):
@@ -1639,17 +1782,38 @@ Cà Mau	Phường Bạc Liêu|Phường Vĩnh Trạch|Phường Hiệp Thành|X�
         def match_seg(seg_text, role, use_fuzzy=True):
             key = (seg_text, role, use_fuzzy)
             if key not in match_cache:
+                if use_fuzzy:
+                    cached_exact = match_cache.get((seg_text, role, False))
+                    if cached_exact is not None:
+                        match_cache[key] = cached_exact
+                        return cached_exact
                 match_cache[key] = self._match_segment(seg_text, role,
                                                        fuzzy_budget,
                                                        use_fuzzy)
             return match_cache[key]
 
+        role_order = self._ROLE_ORDER
+
+        def match_group(groups, roles, use_fuzzy=True):
+            out = [None] * len(roles)
+            for idx in sorted(range(len(roles)), key=lambda i: role_order[roles[i]]):
+                out[idx] = match_seg(groups[idx], roles[idx], use_fuzzy)
+            return out
+
+        def match_group_exact(groups, roles):
+            out = [None] * len(roles)
+            for idx in sorted(range(len(roles)), key=lambda i: role_order[roles[i]]):
+                m = match_seg(groups[idx], roles[idx], False)
+                if m is None or m.dist != 0:
+                    return None
+                out[idx] = m
+            return out
+
         # Fast path: standard address has exactly three comma-separated parts
-        # in street, ward, province order.
+        # in street, ward, province order.  Match province -> ward -> street so
+        # an expensive street fuzzy search can never starve exact admin matches.
         if len(segments) == 3:
-            matches = [match_seg(segments[0], "street"),
-                       match_seg(segments[1], "ward"),
-                       match_seg(segments[2], "province")]
+            matches = match_group(segments, self._ROLES)
             if (all(m is not None for m in matches)
                     and all(m.dist == 0 or m.quality >= 98.0
                             for m in matches)):
@@ -1673,7 +1837,7 @@ Cà Mau	Phường Bạc Liêu|Phường Vĩnh Trạch|Phường Hiệp Thành|X�
             nonlocal best, best_matches, best_roles, best_reliable
             if len(groups) != len(roles):
                 return
-            matches = [match_seg(g, r) for g, r in zip(groups, roles)]
+            matches = match_group(groups, roles)
             if all(m is None for m in matches):
                 return
             q = self._quality(roles, matches)
@@ -1693,7 +1857,12 @@ Cà Mau	Phường Bạc Liêu|Phường Vĩnh Trạch|Phường Hiệp Thành|X�
 
         # For 2 or 3 groups, try all role permutations.
         if n == 3:
+            # Seed canonical (street, ward, province) from match_cache before
+            # checking permutations so a deadline hit never loses valid matches.
+            consider(segments, self._ROLES)
             for roles in self._permutations(self._ROLES):
+                if roles == self._ROLES:
+                    continue
                 if self._out_of_time():
                     break
                 consider(segments, roles)
@@ -1737,16 +1906,12 @@ Cà Mau	Phường Bạc Liêu|Phường Vĩnh Trạch|Phường Hiệp Thành|X�
             # extra-segment type checks.
             if n >= 4:
                 if not any(self._looks_province(s) for s in segments[3:]):
-                    ms = [match_seg(segments[0], "street"),
-                          match_seg(segments[1], "ward"),
-                          match_seg(segments[2], "province")]
-                    if all(m is not None and m.dist == 0 for m in ms):
+                    ms = match_group_exact(segments[:3], self._ROLES)
+                    if ms is not None:
                         return {r: m.name for r, m in zip(self._ROLES, ms)}
                 if not any(self._looks_street(s) for s in segments[:-3]):
-                    ms = [match_seg(segments[-3], "street"),
-                          match_seg(segments[-2], "ward"),
-                          match_seg(segments[-1], "province")]
-                    if all(m is not None and m.dist == 0 for m in ms):
+                    ms = match_group_exact(segments[-3:], self._ROLES)
+                    if ms is not None:
                         return {r: m.name for r, m in zip(self._ROLES, ms)}
                 # Drop one or more non-field segments (district, extra
                 # junk) while keeping street/ward/province in that order.  Do
@@ -1758,10 +1923,8 @@ Cà Mau	Phường Bạc Liêu|Phường Vĩnh Trạch|Phường Hiệp Thành|X�
                            for j in range(combo[2] + 1, n)):
                         continue
                     groups = tuple(segments[i] for i in combo)
-                    ms = [match_seg(groups[0], "street"),
-                          match_seg(groups[1], "ward"),
-                          match_seg(groups[2], "province")]
-                    if all(m is not None and m.dist == 0 for m in ms):
+                    ms = match_group_exact(groups, self._ROLES)
+                    if ms is not None:
                         return {r: m.name for r, m in zip(self._ROLES, ms)}
             # either extra commas inside a component (merge adjacent parts) or
             # an extra component such as an old district (drop some segments).
@@ -1794,29 +1957,18 @@ Cà Mau	Phường Bạc Liêu|Phường Vĩnh Trạch|Phường Hiệp Thành|X�
     # ------------------------------------------------------------ public API
     @staticmethod
     def _clean_extra(text):
-        # Trailing phone and/or country/postcode noise.  Removing one can
-        # expose the other, hence the short repeated pass.
-        trailing_phone = (
-            r"(?:\s*[-–—,;:]\s*)?"
-            r"(?:\b(?:điện thoại|đt|dt|sđt|sdt|dđ|dd|hotline|"
-            r"liên hệ|lh|phone|tel|mobile)\b\s*[:.\-]?\s*)?"
-            r"\b0\d{8,10}\b\s*$")
-        trailing_country = (
-            r"(?:\s*[,;]\s*)?"
-            r"(?:\bViệt Nam\b|\bVN\b|gần chợ|\b\d{5,6}\b)\s*$")
+        has_zero = "0" in text
         for _ in range(2):
-            text = re.sub(trailing_phone, "", text, flags=re.I).strip(" ,;")
-            text = re.sub(trailing_country, "", text, flags=re.I).strip(" ,;")
+            if has_zero:
+                text = Solution._RE_TRAILING_PHONE.sub("", text).strip(" ,;")
+            text = Solution._RE_TRAILING_COUNTRY.sub("", text).strip(" ,;")
         # A leading address label ("Địa chỉ:", "Đ/c:", "Address:").
-        text = re.sub(
-            r"^\s*(?:địa\s*chỉ|đ/c|address)\s*[:.\-–—]?\s*",
-            "", text, flags=re.I)
+        if text[:1] in "ĐđDdAa":
+            text = Solution._RE_LEADING_LABEL.sub("", text)
         # A recipient name + phone number before the address.  The lookahead
         # keeps a trailing-only phone from swallowing the whole address.
-        text = re.sub(
-            r"^\s*[^,;]{0,60}?\b0\d{8,10}\b\s*(?:[-–—:]\s*)?(?:[,;]\s*)?"
-            r"(?=\s*[^\s,;.])",
-            "", text)
+        if has_zero:
+            text = Solution._RE_LEADING_PHONE.sub("", text)
         return text.strip(" ,;")
 
     def process(self, s: str):
