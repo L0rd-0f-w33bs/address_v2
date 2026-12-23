@@ -2821,8 +2821,6 @@ Cà Mau	Phường Bạc Liêu|Phường Vĩnh Trạch|Phường Hiệp Thành|Ph
 
         def consider_matches(roles, matches):
             nonlocal best, best_result, best_reliable, best_wraw
-            if self._outer_out_of_time():
-                return
             if all(m is None for m in matches):
                 return
             q = self._quality(roles, matches)
@@ -2841,8 +2839,6 @@ Cà Mau	Phường Bạc Liêu|Phường Vĩnh Trạch|Phường Hiệp Thành|Ph
                 best_wraw = wraw
 
         def consider(groups, roles):
-            if self._outer_out_of_time():
-                return
             if len(groups) != len(roles):
                 return
             # Province -> Ward (with hint_province) -> Street
@@ -2880,6 +2876,8 @@ Cà Mau	Phường Bạc Liêu|Phường Vĩnh Trạch|Phường Hiệp Thành|Ph
                     continue
                 consider(segments, roles)
             # Tightly gated merge+split fallbacks
+            if best_result is None:
+                return {r: self._default[r] for r in self._ROLES}, -1e9, 0, ""
             if any(best_result.get(r) is None for r in self._ROLES):
                 if not self._is_reliable(wm) and not self._is_reliable(pm):
                     sp = self._split_two_fields(segments[2], "ward", "province", match_seg)
@@ -3072,6 +3070,9 @@ Cà Mau	Phường Bạc Liêu|Phường Vĩnh Trạch|Phường Hiệp Thành|Ph
             return {r: self._default[r] for r in self._ROLES}, ""
         segments = self._split_segments(text)
         res, q, rel, wraw = self._solve_segments(text, segments, " ")
+        if res is None:
+            res = {r: self._default[r] for r in self._ROLES}
+            rel = 0
         if self._outer_out_of_time() or (rel == 3 and all(res.get(r) for r in self._ROLES)):
             return res, wraw
 
