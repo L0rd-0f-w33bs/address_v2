@@ -174,6 +174,9 @@ class Solution:
     # Cooperative per-address budget (seconds) for fuzzy matching ONLY.
     # Exact/Telex/numeric/dedup/initialism lookups never stop on timeout.
     _TIME_BUDGET = 0.03
+    # Outer safety deadline for the whole parse.  The fuzzy budget above is
+    # tried first; this only limits pathological/exact work at 70 ms.
+    _OUTER_TIME_BUDGET = 0.07
 
     _ADMIN_WARDS = """
 Hà Nội	Phường Ba Đình|Phường Ngọc Hà|Phường Giảng Võ|Phường Hoàn Kiếm|Phường Cửa Nam|Phường Phú Thượng|Phường Hồng Hà|Phường Tây Hồ|Phường Bồ Đề|Phường Việt Hưng|Phường Phúc Lợi|Phường Long Biên|Phường Nghĩa Đô|Phường Cầu Giấy|Phường Yên Hòa|Phường Ô Chợ Dừa|Phường Láng|Phường Văn Miếu - Quốc Tử Giám|Phường Kim Liên|Phường Đống Đa|Phường Hai Bà Trưng|Phường Vĩnh Tuy|Phường Bạch Mai|Phường Vĩnh Hưng|Phường Định Công|Phường Tương Mai|Phường Lĩnh Nam|Phường Hoàng Mai|Phường Hoàng Liệt|Phường Yên Sở|Phường Phương Liệt|Phường Khương Đình|Phường Thanh Xuân|Phường Từ Liêm|Phường Thượng Cát|Phường Đông Ngạc|Phường Xuân Đỉnh|Phường Tây Tựu|Phường Phú Diễn|Phường Xuân Phương|Phường Tây Mỗ|Phường Đại Mỗ|Phường Thanh Liệt|Phường Kiến Hưng|Phường Hà Đông|Phường Yên Nghĩa|Phường Phú Lương|Phường Sơn Tây|Phường Tùng Thiện|Phường Dương Nội|Phường Chương Mỹ|Xã Sóc Sơn|Xã Kim Anh|Xã Trung Giã|Xã Đa Phúc|Xã Nội Bài|Xã Đông Anh|Xã Phúc Thịnh|Xã Thư Lâm|Xã Thiên Lộc|Xã Vĩnh Thanh|Xã Phù Đổng|Xã Thuận An|Xã Gia Lâm|Xã Bát Tràng|Xã Thanh Trì|Xã Đại Thanh|Xã Ngọc Hồi|Xã Nam Phù|Xã Yên Xuân|Xã Quang Minh|Xã Yên Lãng|Xã Tiến Thắng|Xã Mê Linh|Xã Đoài Phương|Xã Quảng Oai|Xã Cổ Đô|Xã Minh Châu|Xã Vật Lại|Xã Bất Bạt|Xã Suối Hai|Xã Ba Vì|Xã Yên Bài|Xã Phúc Thọ|Xã Phúc Lộc|Xã Hát Môn|Xã Đan Phượng|Xã Liên Minh|Xã Ô Diên|Xã Hoài Đức|Xã Dương Hòa|Xã Sơn Đồng|Xã An Khánh|Xã Quốc Oai|Xã Kiều Phú|Xã Hưng Đạo|Xã Phú Cát|Xã Thạch Thất|Xã Hạ Bằng|Xã Hòa Lạc|Xã Tây Phương|Xã Phú Nghĩa|Xã Xuân Mai|Xã Quảng Bị|Xã Trần Phú|Xã Hòa Phú|Xã Thanh Oai|Xã Bình Minh|Xã Tam Hưng|Xã Dân Hòa|Xã Thường Tín|Xã Hồng Vân|Xã Thượng Phúc|Xã Chương Dương|Xã Phú Xuyên|Xã Phượng Dực|Xã Chuyên Mỹ|Xã Đại Xuyên|Xã Vân Đình|Xã Ứng Thiên|Xã Ứng Hòa|Xã Hòa Xá|Xã Mỹ Đức|Xã Phúc Sơn|Xã Hồng Sơn|Xã Hương Sơn
@@ -1399,6 +1402,7 @@ Cà Mau	Phường Bạc Liêu|Phường Vĩnh Trạch|Phường Hiệp Thành|Ph
 
         self._default = {"province": None, "ward": None, "street": None}
         self._deadline = None
+        self._outer_deadline = None
 
         prov_aliases, prov_amb = self._make_province_aliases()
         ward_aliases = self._make_ward_aliases()
@@ -1793,6 +1797,8 @@ Cà Mau	Phường Bạc Liêu|Phường Vĩnh Trạch|Phường Hiệp Thành|Ph
 
     def _candidates(self, text, role=None):
         """Return list of (cand, removed_tokens, removed_chars, raw, is_weak)."""
+        if self._outer_out_of_time():
+            return []
         results = {}
 
         def add_from_text(src_text, extra_removed=0):
@@ -1939,6 +1945,10 @@ Cà Mau	Phường Bạc Liêu|Phường Vĩnh Trạch|Phường Hiệp Thành|Ph
     def _out_of_time(self):
         return (self._deadline is not None
                 and time.perf_counter() >= self._deadline)
+
+    def _outer_out_of_time(self):
+        return (self._outer_deadline is not None
+                and time.perf_counter() >= self._outer_deadline)
 
     def _pick_exact_or_special(self, cands, ordered, text, role, bonus,
                                hint_province=None, hint_ward=None,
@@ -2156,6 +2166,8 @@ Cà Mau	Phường Bạc Liêu|Phường Vĩnh Trạch|Phường Hiệp Thành|Ph
 
     def _match_segment(self, text, role, fuzzy_budget=None, use_fuzzy=True,
                        hint_province=None, hint_ward=None, hint_ward_raw=""):
+        if self._outer_out_of_time():
+            return None
         if not text:
             return None
         if self._looks_district(text):
@@ -2417,6 +2429,8 @@ Cà Mau	Phường Bạc Liêu|Phường Vĩnh Trạch|Phường Hiệp Thành|Ph
         return sm, wm, pm
 
     def _marker_triples(self, text):
+        if self._outer_out_of_time():
+            return []
         raw_toks = self._tokenize(text)
         toks = [t for _, _, t in raw_toks]
         if not toks:
@@ -2448,7 +2462,11 @@ Cà Mau	Phường Bạc Liêu|Phường Vĩnh Trạch|Phường Hiệp Thành|Ph
 
         out = []
         for wi in ward_markers:
+            if self._outer_out_of_time():
+                break
             for pi in prov_markers:
+                if self._outer_out_of_time():
+                    return out
                 if pi <= wi:
                     continue
                 district_end = ([d for d in district_starts if wi < d < pi]
@@ -2465,6 +2483,8 @@ Cà Mau	Phường Bạc Liêu|Phường Vĩnh Trạch|Phường Hiệp Thành|Ph
         return out
 
     def _split_two_fields(self, seg_text, role1, role2, match_seg, hint_province=None):
+        if self._outer_out_of_time():
+            return None
         raw_toks = self._tokenize(seg_text)
         toks = [t for _, _, t in raw_toks]
         n = len(toks)
@@ -2476,6 +2496,8 @@ Cà Mau	Phường Bạc Liêu|Phường Vĩnh Trạch|Phường Hiệp Thành|Ph
         def eval_split(use_fuzzy):
             best = None
             for i in range(1, n):
+                if self._outer_out_of_time():
+                    break
                 p2 = seg_text[raw_toks[i][0]:].strip(" ,;/-")
                 if role2 == "province":
                     m2 = match_seg(p2, role2, use_fuzzy=use_fuzzy)
@@ -2531,6 +2553,8 @@ Cà Mau	Phường Bạc Liêu|Phường Vĩnh Trạch|Phường Hiệp Thành|Ph
         raw_toks = self._tokenize(text)
         toks = [t for _, _, t in raw_toks]
         n = len(toks)
+        if self._outer_out_of_time():
+            return None, None, 0, ""
         if n == 0:
             return None, None, 0, ""
 
@@ -2603,6 +2627,8 @@ Cà Mau	Phường Bạc Liêu|Phường Vĩnh Trạch|Phường Hiệp Thành|Ph
 
             overall = None
             for prefix_end in prefix_ends:
+                if self._outer_out_of_time():
+                    break
                 best = None
                 best_result = None
                 best_reliable = 0
@@ -2706,7 +2732,7 @@ Cà Mau	Phường Bạc Liêu|Phường Vĩnh Trạch|Phường Hiệp Thành|Ph
             if pkey in seen_ps:
                 continue
             seen_ps.add(pkey)
-            if self._out_of_time() and best_overall is not None:
+            if (self._out_of_time() or self._outer_out_of_time()) and best_overall is not None:
                 break
             cand = parse_for_prov(ps, pm)
             if cand is None:
@@ -2717,6 +2743,8 @@ Cà Mau	Phường Bạc Liêu|Phường Vĩnh Trạch|Phường Hiệp Thành|Ph
 
     def _prefix_parse(self, text, matcher=None):
         """Reversed comma-less parse: Province Ward Street."""
+        if self._outer_out_of_time():
+            return None, None, 0, ""
         raw_toks = self._tokenize(text)
         n = len(raw_toks)
         if n < 2:
@@ -2734,10 +2762,14 @@ Cà Mau	Phường Bạc Liêu|Phường Vĩnh Trạch|Phường Hiệp Thành|Ph
 
         best = None
         for p_end in range(1, min(n, 7)):
+            if self._outer_out_of_time():
+                break
             pm = match(0, p_end, "province", False)
             if pm is None:
                 continue
             for w_end in range(p_end + 1, min(n, p_end + 9) + 1):
+                if self._outer_out_of_time():
+                    break
                 wm = match(p_end, w_end, "ward", False, hint_province=pm.name)
                 if wm is None:
                     continue
@@ -2755,6 +2787,8 @@ Cà Mau	Phường Bạc Liêu|Phường Vĩnh Trạch|Phường Hiệp Thành|Ph
         return best if best is not None else (None, None, 0, "")
 
     def _solve_segments(self, text, segments, joiner=" "):
+        if self._outer_out_of_time():
+            return {r: self._default[r] for r in self._ROLES}, -1e9, 0, ""
         if not segments:
             return {r: self._default[r] for r in self._ROLES}, -1e9, 0, ""
         n = len(segments)
@@ -2765,6 +2799,8 @@ Cà Mau	Phường Bạc Liêu|Phường Vĩnh Trạch|Phường Hiệp Thành|Ph
                       hint_ward=None, hint_ward_raw=""):
             key = (seg_text, role, use_fuzzy, hint_province, hint_ward, hint_ward_raw)
             if key not in match_cache:
+                if self._outer_out_of_time():
+                    return None
                 if use_fuzzy:
                     cached_exact = match_cache.get(
                         (seg_text, role, False, hint_province, hint_ward, hint_ward_raw)
@@ -2785,6 +2821,8 @@ Cà Mau	Phường Bạc Liêu|Phường Vĩnh Trạch|Phường Hiệp Thành|Ph
 
         def consider_matches(roles, matches):
             nonlocal best, best_result, best_reliable, best_wraw
+            if self._outer_out_of_time():
+                return
             if all(m is None for m in matches):
                 return
             q = self._quality(roles, matches)
@@ -2803,6 +2841,8 @@ Cà Mau	Phường Bạc Liêu|Phường Vĩnh Trạch|Phường Hiệp Thành|Ph
                 best_wraw = wraw
 
         def consider(groups, roles):
+            if self._outer_out_of_time():
+                return
             if len(groups) != len(roles):
                 return
             # Province -> Ward (with hint_province) -> Street
@@ -3028,9 +3068,11 @@ Cà Mau	Phường Bạc Liêu|Phường Vĩnh Trạch|Phường Hiệp Thành|Ph
         return best_result, best, best_reliable, best_wraw
 
     def _solve(self, text):
+        if self._outer_out_of_time():
+            return {r: self._default[r] for r in self._ROLES}, ""
         segments = self._split_segments(text)
         res, q, rel, wraw = self._solve_segments(text, segments, " ")
-        if rel == 3 and all(res.get(r) for r in self._ROLES):
+        if self._outer_out_of_time() or (rel == 3 and all(res.get(r) for r in self._ROLES)):
             return res, wraw
 
         # Alternative delimiters if primary parse wasn't fully reliable
@@ -3039,6 +3081,8 @@ Cà Mau	Phường Bạc Liêu|Phường Vĩnh Trạch|Phường Hiệp Thành|Ph
             (self._RE_ALT_DELIM_DASH, " - "),
             (self._RE_ALT_DELIM_SLASH, " / "),
         ):
+            if self._outer_out_of_time():
+                break
             if not pat.search(text):
                 continue
             parts = [p.strip() for p in pat.split(text) if p.strip()]
@@ -3051,7 +3095,8 @@ Cà Mau	Phường Bạc Liêu|Phường Vĩnh Trạch|Phường Hiệp Thành|Ph
                     return res, wraw
 
         # Try converting location parentheticals into commas (e.g. "Phường Cẩm Lệ (Đà Nẵng)")
-        if "(" in text and ")" in text and not (rel == 3 and all(res.get(r) for r in self._ROLES)):
+        if ("(" in text and ")" in text and not self._outer_out_of_time()
+                and not (rel == 3 and all(res.get(r) for r in self._ROLES))):
             alt_text = text.replace("(", ", ").replace(")", ", ")
             alt_segs = self._split_segments(alt_text)
             if len(alt_segs) >= 2:
@@ -3115,17 +3160,21 @@ Cà Mau	Phường Bạc Liêu|Phường Vĩnh Trạch|Phường Hiệp Thành|Ph
         text = unicodedata.normalize("NFC", s).strip()
         if not text:
             return {r: self._default[r] for r in self._ROLES}
-        text = self._clean_extra(text)
-        if not text:
-            return {r: self._default[r] for r in self._ROLES}
-        self._deadline = time.perf_counter() + self._TIME_BUDGET
+        self._outer_deadline = time.perf_counter() + self._OUTER_TIME_BUDGET
         try:
-            out, wraw = self._solve(text)
+            text = self._clean_extra(text)
+            if not text:
+                return {r: self._default[r] for r in self._ROLES}
+            self._deadline = time.perf_counter() + self._TIME_BUDGET
+            try:
+                out, wraw = self._solve(text)
+            finally:
+                self._deadline = None
+            out = self._infer_province_from_ward(out, wraw)
+            return {
+                "province": out.get("province", self._default["province"]),
+                "ward": out.get("ward", self._default["ward"]),
+                "street": out.get("street", self._default["street"]),
+            }
         finally:
-            self._deadline = None
-        out = self._infer_province_from_ward(out, wraw)
-        return {
-            "province": out.get("province", self._default["province"]),
-            "ward": out.get("ward", self._default["ward"]),
-            "street": out.get("street", self._default["street"]),
-        }
+            self._outer_deadline = None
